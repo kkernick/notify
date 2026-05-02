@@ -1,0 +1,47 @@
+[package]
+name = "notify"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.5.39", features = ["derive", "help", "usage", "std", "suggestions"], default-features = false }
+console = { version = "0.16.3", default-features = false }
+dbus = { version = "0.9.10", default-features = false }
+dialoguer = { version = "0.12.0", default-features = false }
+heck = { version = "0.5.0", default-features = false }
+log = { version = "0.4.29", default-features = false }
+nix = { version = "0.31.2", default-features = false }
+parking_lot = { version = "0.12.5", default-features = false }
+thiserror = { version = "2.0.17", default-features = false }
+
+[workspace.lints.rust]
+unused_crate_dependencies = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[workspace.lints.clippy]
+absolute_paths = "warn"
+arithmetic_side_effects = "warn"
+clone_on_ref_ptr = "warn"
+missing_docs_in_private_items = "warn"
+mutex_atomic = "warn"
+mutex_integer = "warn"
+str_to_string = "warn"
+unreachable = "warn"
+use_debug = "warn"
+unused_results = "warn"
+unwrap_used = "warn"
+panic = "warn"
+infinite_loop = "warn"
+correctess = "warn"
+nursery = "warn"
+pedantic = "warn"
+suspicious = "warn"
+complexity = "warn"
+perf = "warn"
+implicit_hasher = {level = "allow", priority = 1}
+needless_continue = {level = "allow", priority = 1}
+
+[lints]
+workspace = true
