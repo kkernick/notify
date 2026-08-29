@@ -552,14 +552,15 @@ mod tests {
 
     #[test]
     pub fn notify_action() -> Result<(), Error> {
-        assert!(
+        assert_eq!(
             action(
                 "Notify Test",
                 "This is an action test!",
                 None,
                 None,
                 vec![("Test".to_owned(), "Test".to_owned())]
-            )? == "Test"
+            )?,
+            "Test"
         );
         Ok(())
     }
