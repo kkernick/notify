@@ -73,11 +73,6 @@ type Notifier = dyn Fn(&Record, Level) -> bool + Send + Sync + 'static;
 /// Errors for the `NotifyLogger`.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// Errors for when the console-fallback fails to receive
-    /// user input for an action.
-    #[error("Failed to query user: {0}")]
-    Dialog(#[from] dialoguer::Error),
-
     /// Errors with the dbus crate
     #[error("Failed to communicate with the user bus: {0}")]
     Dbus(#[from] dbus::Error),
@@ -173,23 +168,6 @@ fn console_format(content: &str) -> String {
     content
 }
 
-/// Get actions from the console.
-fn console_actions(
-    title: &str,
-    body: &str,
-    urgency: Option<Urgency>,
-    actions: &Vec<String>,
-) -> Result<String, Error> {
-    let msg = console_msg(title, body, urgency);
-    let _lock = LOCK.lock();
-    let result = dialoguer::Select::new()
-        .with_prompt(msg)
-        .default(0)
-        .items(actions)
-        .interact()?;
-    Ok(actions[result].clone())
-}
-
 /// Construct a Message to send across the User Bus.
 #[allow(
     clippy::ref_option,
@@ -273,9 +251,6 @@ pub fn notify(
 /// Send a Notification across the User Bus with a set of Actions.
 /// The selected Action, if the user choose one, is returned.
 ///
-/// Should an error preventing sending a Notification, the dialoguer
-/// crate will be used to prompt from the terminal.
-///
 /// ## Errors
 /// This function will fail if a connection to the user bus could not be made, or if
 /// the message could not be sent.
@@ -296,99 +271,76 @@ pub fn action(
 
     // Format.
     let mut a = Vec::new();
-    for (key, value) in actions.clone() {
+    for (key, value) in actions {
         a.push(key);
         a.push(value);
     }
 
-    let result = || -> Result<String, Error> {
-        // Get a connection, and send the notification.
-        let connection = LocalConnection::new_session()?;
-        let msg = get_msg(&title, &body, &timeout, urgency, Some(&a));
-        let response = connection.send_with_reply_and_block(msg, Duration::from_secs(1))?;
-        let Some(id) = response.get1::<u32>() else {
-            return Err(Error::Connection);
-        };
-
-        // The Bus will Broadcast the response through an ActionInvoked Member,
-        // with a pair containing the response, and the ID we got from the original call.
-        let found = Arc::new(AtomicBool::new(false));
-        let action = Arc::<Mutex<String>>::default();
-        let found_clone = Arc::clone(&found);
-        let action_clone = Arc::clone(&action);
-        let rule = MatchRule::new()
-            .with_path("/org/freedesktop/Notifications")
-            .with_interface("org.freedesktop.Notifications")
-            .with_member("ActionInvoked")
-            .with_type(MessageType::Signal);
-
-        // Monitor the Bus.
-        let monitor = LocalConnection::new_session()?;
-        let proxy = monitor.with_proxy(
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            Duration::from_secs(1),
-        );
-        let _: () = proxy.method_call(
-            "org.freedesktop.DBus.Monitoring",
-            "BecomeMonitor",
-            (vec![rule.match_str()], 0u32),
-        )?;
-
-        // Watch the Bus for our desired notification.
-        let _ = monitor.start_receive(
-            MatchRule::new(),
-            Box::new(move |msg: Message, _conn: &LocalConnection| -> bool {
-                if found_clone.load(Ordering::Relaxed) {
-                    true
-                } else {
-                    let (notif_id, action_key): (u32, String) = match msg.read2() {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return true;
-                        }
-                    };
-
-                    if notif_id == id {
-                        *action_clone.lock() = action_key;
-                        found_clone.store(true, Ordering::Relaxed);
-                        false
-                    } else {
-                        true
-                    }
-                }
-            }),
-        );
-
-        // Wait until the callback fires.
-        let timeout = timeout.unwrap_or(Duration::from_secs(10));
-        let start = Instant::now();
-        while !found.load(Ordering::Relaxed) && start.elapsed() < timeout {
-            let _ = monitor.process(Duration::from_secs(1))?;
-        }
-        Ok(Arc::into_inner(action).unwrap().into_inner())
+    // Get a connection, and send the notification.
+    let connection = LocalConnection::new_session()?;
+    let msg = get_msg(&title, &body, &timeout, urgency, Some(&a));
+    let response = connection.send_with_reply_and_block(msg, Duration::from_secs(1))?;
+    let Some(id) = response.get1::<u32>() else {
+        return Err(Error::Connection);
     };
 
-    // If we couldn't get a response, ask on the terminal, instead.
-    if let Ok(result) = result() {
-        Ok(result)
-    } else {
-        let _lock = LOCK.lock();
-        let response = console_actions(
-            &title,
-            &body,
-            urgency,
-            &actions.iter().map(|(_, v)| v.to_owned()).collect(),
-        )?;
+    // The Bus will Broadcast the response through an ActionInvoked Member,
+    // with a pair containing the response, and the ID we got from the original call.
+    let found = Arc::new(AtomicBool::new(false));
+    let action = Arc::<Mutex<String>>::default();
+    let found_clone = Arc::clone(&found);
+    let action_clone = Arc::clone(&action);
+    let rule = MatchRule::new()
+        .with_path("/org/freedesktop/Notifications")
+        .with_interface("org.freedesktop.Notifications")
+        .with_member("ActionInvoked")
+        .with_type(MessageType::Signal);
 
-        Ok(actions
-            .into_iter()
-            .find_map(|(k, v)| if v == response { Some(k) } else { None })
-            .iter()
-            .next()
-            .unwrap()
-            .to_owned())
+    // Monitor the Bus.
+    let monitor = LocalConnection::new_session()?;
+    let proxy = monitor.with_proxy(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        Duration::from_secs(1),
+    );
+    let _: () = proxy.method_call(
+        "org.freedesktop.DBus.Monitoring",
+        "BecomeMonitor",
+        (vec![rule.match_str()], 0u32),
+    )?;
+
+    // Watch the Bus for our desired notification.
+    let _ = monitor.start_receive(
+        MatchRule::new(),
+        Box::new(move |msg: Message, _conn: &LocalConnection| -> bool {
+            if found_clone.load(Ordering::Relaxed) {
+                true
+            } else {
+                let (notif_id, action_key): (u32, String) = match msg.read2() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return true;
+                    }
+                };
+
+                if notif_id == id {
+                    *action_clone.lock() = action_key;
+                    found_clone.store(true, Ordering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            }
+        }),
+    );
+
+    // Wait until the callback fires.
+    let timeout = timeout.unwrap_or(Duration::from_secs(10));
+    let start = Instant::now();
+    while !found.load(Ordering::Relaxed) && start.elapsed() < timeout {
+        let _ = monitor.process(Duration::from_secs(1))?;
     }
+    Ok(Arc::into_inner(action).unwrap().into_inner())
 }
 
 /// Get the color that should be used for particular log level.
