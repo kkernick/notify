@@ -92,12 +92,17 @@ pub enum Error {
     /// Errors setting the Notifier.
     #[error("Unexpected response from the user-bus")]
     Connection,
+
+    /// Timeout waiting for response
+    #[error("Timeout waiting for response")]
+    Timeout,
 }
 
 /// The urgency level of a Notification.
 /// The Desktop Environment is free to interpret this as it wants.
 /// This should, therefore, be seen as a suggestion.
-#[derive(Default, Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Default, Clone, Copy, Debug)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum Urgency {
     Low,
 
@@ -254,11 +259,6 @@ pub fn notify(
 /// ## Errors
 /// This function will fail if a connection to the user bus could not be made, or if
 /// the message could not be sent.
-#[allow(
-    clippy::missing_panics_doc,
-    clippy::unwrap_used,
-    reason = "We will never panic unwrapping the Arc"
-)]
 pub fn action(
     title: impl Into<Cow<'static, str>>,
     body: impl Into<Cow<'static, str>>,
@@ -340,7 +340,8 @@ pub fn action(
     while !found.load(Ordering::Relaxed) && start.elapsed() < timeout {
         let _ = monitor.process(Duration::from_secs(1))?;
     }
-    Ok(Arc::into_inner(action).unwrap().into_inner())
+
+    Arc::into_inner(action).map_or_else(|| Err(Error::Timeout), |inner| Ok(inner.into_inner()))
 }
 
 /// Get the color that should be used for particular log level.
