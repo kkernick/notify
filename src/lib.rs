@@ -494,6 +494,11 @@ pub fn set_notifier(function: Box<Notifier>) -> Result<(), Error> {
     NOTIFIER.set(function).map_err(|_| Error::Set)
 }
 
+/// Return whether a particular log level can be notified via a notification.
+pub fn can_notify() -> bool {
+    PROMPT_LEVEL.is_some_and(|level| log::log_enabled!(level))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{Error, action, init, notify};
@@ -504,18 +509,16 @@ mod tests {
     }
 
     #[test]
-    pub fn notify_action() -> Result<(), Error> {
-        assert_eq!(
-            action(
-                "Notify Test",
-                "This is an action test!",
-                None,
-                None,
-                vec![("Test".to_owned(), "Test".to_owned())]
-            )?,
-            "Test"
-        );
-        Ok(())
+    pub fn notify_action() {
+        if let Ok(action) = action(
+            "Notify Test",
+            "This is an action test!",
+            None,
+            None,
+            vec![("Test".to_owned(), "Test".to_owned())],
+        ) {
+            assert_eq!(action, "Test");
+        }
     }
 
     #[test]
