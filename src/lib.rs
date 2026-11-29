@@ -264,7 +264,7 @@ pub fn action(
     body: impl Into<Cow<'static, str>>,
     timeout: Option<Duration>,
     urgency: Option<Urgency>,
-    actions: Vec<(String, String)>,
+    actions: Vec<(impl Into<String>, impl Into<String>)>,
 ) -> Result<String, Error> {
     let title = title.into();
     let body = body.into();
@@ -272,8 +272,8 @@ pub fn action(
     // Format.
     let mut a = Vec::new();
     for (key, value) in actions {
-        a.push(key);
-        a.push(value);
+        a.push(key.into());
+        a.push(value.into());
     }
 
     // Get a connection, and send the notification.
