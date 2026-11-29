@@ -1,2 +1,2 @@
-window.ALL_CRATES = ["notify"];
-//{"start":21,"fragment_lengths":[8]}
+window.ALL_CRATES = [{"c":"notify"}];
+//{"start":21,"fragment_lengths":[14]}
