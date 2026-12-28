@@ -4,7 +4,7 @@ use console::{StyledObject, style};
 use dbus::{
     Message, MessageType,
     arg::Variant,
-    blocking::{BlockingSender, LocalConnection},
+    blocking::{BlockingSender, LocalConnection, SyncConnection},
     channel::MatchingReceiver,
     message::MatchRule,
 };
@@ -17,11 +17,11 @@ use std::{
     collections::HashMap,
     env,
     fmt::{self, Write},
-    io::{IsTerminal, stdout},
+    io::{IsTerminal, stderr, stdout},
     process,
     sync::{
         Arc, LazyLock, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -62,6 +62,27 @@ static LOCK: LazyLock<ReentrantMutex<()>> = LazyLock::new(ReentrantMutex::defaul
 /// A custom Notifier that the LOGGER will use, if set.
 static NOTIFIER: OnceLock<Box<Notifier>> = OnceLock::new();
 
+/// The maximum number of consecutive session-bus failures tolerated before this
+/// process stops attempting desktop notifications and falls back to the console.
+const MAX_BUS_FAILURES: usize = 3;
+
+/// Counts consecutive session-bus failures
+static BUS_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+/// The cached session-bus connection used to send notifications.
+static SESSION: OnceLock<SyncConnection> = OnceLock::new();
+
+/// The application name reported to the notification server.
+static APP_NAME: LazyLock<String> = LazyLock::new(|| {
+    env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_title_case())
+        })
+        .unwrap_or_else(|| "Notify".to_owned())
+});
+
 /// A D-Bus Map
 #[allow(clippy::absolute_paths)]
 type VariantMap<'a> = HashMap<&'a str, Variant<Box<dyn dbus::arg::RefArg>>>;
@@ -89,8 +110,8 @@ pub enum Error {
     #[error("Failed to set notify logger")]
     Set,
 
-    /// Errors setting the Notifier.
-    #[error("Unexpected response from the user-bus")]
+    /// The session bus was unavailable, or the reply was unexpected.
+    #[error("No usable session-bus connection, or an unexpected reply")]
     Connection,
 
     /// Timeout waiting for response
@@ -131,55 +152,54 @@ impl fmt::Display for Urgency {
     }
 }
 
-/// Format a message so it can be displayed on the console.
-fn console_msg(title: &str, body: &str, urgency: Option<Urgency>) -> String {
-    let msg = format!(
-        "{}: {body}",
-        match urgency.unwrap_or_default() {
-            Urgency::Low => style(title).blue().bold(),
-            Urgency::Normal => style(title).bold(),
-            Urgency::Critical => style(title).red().bold(),
-        }
-        .force_styling(true),
-    );
-    console_format(&msg)
+/// Where a notification was delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// The notification was sent to the desktop via the user session bus.
+    Desktop,
+
+    /// The notification was printed to the console instead, because the
+    /// session bus was unavailable or the message could not be delivered.
+    Console,
+}
+
+/// Remove control characters from a string.
+fn sanitize(content: &str) -> Cow<'_, str> {
+    if content.chars().any(char::is_control) {
+        Cow::Owned(content.chars().filter(|c| !c.is_control()).collect())
+    } else {
+        Cow::Borrowed(content)
+    }
 }
 
 /// Convert the HTML tags defined by the Notification Spec to console formatting.
-fn style_tag<F>(mut msg: String, open: &str, close: &str, style: F) -> String
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "Indices are bounded by the content length, so the additions cannot overflow."
+)]
+fn style_tag<F>(content: &str, open: &str, close: &str, style: F) -> String
 where
     F: Fn(&str) -> StyledObject<&str>,
 {
-    while let Some(start) = msg.find(open)
-        && let Some(end) = msg.find(close)
-    {
-        let pre = &msg[..start];
-        if let Some(pi) = end.checked_add(close.len())
-            && let Some(start) = start.checked_add(open.len())
-        {
-            let post = &msg[pi..];
-            let extract = style(&msg[start..end]).force_styling(true);
-            msg = format!("{pre}{extract}{post}");
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(start) = rest.find(open) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + open.len()..];
+        if let Some(end) = after_open.find(close) {
+            out.push_str(&style(&after_open[..end]).force_styling(true).to_string());
+            rest = &after_open[end + close.len()..];
+        } else {
+            out.push_str(open);
+            rest = after_open;
         }
     }
-    msg
-}
-
-/// Format style tags.
-fn console_format(content: &str) -> String {
-    let mut content = content.to_owned();
-    content = style_tag(content, "<b>", "</b>", |tag: &str| style(tag).bold());
-    content = style_tag(content, "<i>", "</i>", |tag: &str| style(tag).italic());
-    content
+    out.push_str(rest);
+    out
 }
 
 /// Construct a Message to send across the User Bus.
-#[allow(
-    clippy::ref_option,
-    clippy::cast_possible_wrap,
-    clippy::cast_possible_truncation
-)]
-#[allow(clippy::unwrap_used, reason = "All arguments are hard-coded.")]
+#[allow(clippy::ref_option, clippy::unwrap_used)]
 fn get_msg(
     title: &str,
     body: &str,
@@ -191,7 +211,10 @@ fn get_msg(
     if let Some(urgency) = urgency {
         let _ = hints.insert("urgency", Variant(Box::new(urgency.byte())));
     }
-    let _ = hints.insert("sender-pid", Variant(Box::new(process::id() as i32)));
+    let _ = hints.insert(
+        "sender-pid",
+        Variant(Box::new(i32::try_from(process::id()).unwrap_or(i32::MAX))),
+    );
 
     let a_placeholder = Vec::new();
     let a = actions.unwrap_or(&a_placeholder);
@@ -204,15 +227,7 @@ fn get_msg(
     )
     .unwrap()
     // App Name
-    .append1(
-        if let Ok(path) = env::current_exe()
-            && let Some(name) = path.file_name()
-        {
-            name.to_string_lossy().to_title_case()
-        } else {
-            "Notify".to_owned()
-        },
-    )
+    .append1(APP_NAME.as_str())
     // Replace ID and Icon are empty
     .append2(0u32, "")
     // Summary and Body
@@ -220,128 +235,178 @@ fn get_msg(
     // Actions and Hints
     .append2(a, hints)
     // Timeout
-    .append1(timeout.map_or(-1, |timeout| timeout.as_millis() as i32))
+    .append1(timeout.map_or(-1, |timeout| {
+        i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX)
+    }))
+}
+
+/// Record a session-bus failure
+fn note_bus_failure() {
+    let _ = BUS_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Send a method call on the cached session-bus connection and await the
+/// reply, recording failures for the circuit breaker.
+fn send_bus_call(msg: Message) -> Result<Message, Error> {
+    if BUS_FAILURES.load(Ordering::Relaxed) >= MAX_BUS_FAILURES {
+        return Err(Error::Connection);
+    }
+    let connection = SESSION.get().map_or_else(
+        || {
+            SyncConnection::new_session().map_or_else(
+                |_| {
+                    note_bus_failure();
+                    None
+                },
+                |connection| {
+                    let _ = SESSION.set(connection);
+                    SESSION.get()
+                },
+            )
+        },
+        Some,
+    );
+    let Some(connection) = connection else {
+        return Err(Error::Connection);
+    };
+    match connection.send_with_reply_and_block(msg, Duration::from_secs(1)) {
+        Ok(reply) => {
+            BUS_FAILURES.store(0, Ordering::Relaxed);
+            Ok(reply)
+        }
+        Err(error) => {
+            note_bus_failure();
+            Err(error.into())
+        }
+    }
 }
 
 /// Send a stateless Notification across the User Bus.
-/// If there is a failure sending the message, it will be sent
-/// to the terminal.
-///
-/// ## Errors
-/// This function will fail if a connection to the user bus could not be made, or if
-/// the message could not be sent.
 pub fn notify(
     title: impl Into<Cow<'static, str>>,
     body: impl Into<Cow<'static, str>>,
     timeout: Option<Duration>,
     urgency: Option<Urgency>,
-) -> Result<(), Error> {
+) -> Delivery {
     let title = title.into();
     let body = body.into();
 
     let msg = get_msg(&title, &body, &timeout, urgency, None);
-    let result = || -> Result<(), Error> {
-        let connection = LocalConnection::new_session()?;
-        let _ = connection.send_with_reply_and_block(msg, Duration::from_secs(1))?;
-        Ok(())
-    };
-
-    if result().is_err() {
+    if send_bus_call(msg).is_ok() {
+        Delivery::Desktop
+    } else {
+        let title = sanitize(&title);
+        let body = sanitize(&body);
+        let mut console = format!(
+            "{}: {body}",
+            match urgency.unwrap_or_default() {
+                Urgency::Low => style(&*title).blue().bold(),
+                Urgency::Normal => style(&*title).bold(),
+                Urgency::Critical => style(&*title).red().bold(),
+            }
+            .force_styling(true),
+        );
+        console = style_tag(&console, "<b>", "</b>", |tag: &str| style(tag).bold());
+        console = style_tag(&console, "<i>", "</i>", |tag: &str| style(tag).italic());
         let _lock = LOCK.lock();
-        println!("{}", console_msg(&title, &body, urgency));
+        println!("{console}");
+        Delivery::Console
     }
-    Ok(())
 }
 
 /// Send a Notification across the User Bus with a set of Actions.
-/// The selected Action, if the user choose one, is returned.
 ///
-/// ## Errors
-/// This function will fail if a connection to the user bus could not be made, or if
-/// the message could not be sent.
+/// The returned value is the key of the action invoked by the user. Note that
+/// notification IDs are assigned by the notification server and are shared by
+/// all applications using it
+///
+/// # Errors
+/// This function will fail if the notification could not be sent, if the
+/// session bus was lost while waiting, or if no action was invoked within
+/// `wait`.
 pub fn action(
     title: impl Into<Cow<'static, str>>,
     body: impl Into<Cow<'static, str>>,
     timeout: Option<Duration>,
     urgency: Option<Urgency>,
     actions: Vec<(impl Into<String>, impl Into<String>)>,
+    wait: Option<Duration>,
 ) -> Result<String, Error> {
     let title = title.into();
     let body = body.into();
 
-    // Format.
+    // Format the actions as alternating key/value pairs.
     let mut a = Vec::new();
     for (key, value) in actions {
         a.push(key.into());
         a.push(value.into());
     }
 
-    // Get a connection, and send the notification.
-    let connection = LocalConnection::new_session()?;
     let msg = get_msg(&title, &body, &timeout, urgency, Some(&a));
-    let response = connection.send_with_reply_and_block(msg, Duration::from_secs(1))?;
-    let Some(id) = response.get1::<u32>() else {
-        return Err(Error::Connection);
-    };
 
-    // The Bus will Broadcast the response through an ActionInvoked Member,
-    // with a pair containing the response, and the ID we got from the original call.
-    let found = Arc::new(AtomicBool::new(false));
-    let action = Arc::<Mutex<String>>::default();
-    let found_clone = Arc::clone(&found);
-    let action_clone = Arc::clone(&action);
-    let rule = MatchRule::new()
+    // Start monitoring sending, so an action invoked immediately is not missed.
+    let monitor = LocalConnection::new_session()?;
+
+    let mut rule = MatchRule::new()
         .with_path("/org/freedesktop/Notifications")
         .with_interface("org.freedesktop.Notifications")
         .with_member("ActionInvoked")
         .with_type(MessageType::Signal);
 
-    // Monitor the Bus.
-    let monitor = LocalConnection::new_session()?;
     let proxy = monitor.with_proxy(
         "org.freedesktop.DBus",
         "/org/freedesktop/DBus",
         Duration::from_secs(1),
     );
+
+    let owner: Result<(String,), dbus::Error> = proxy.method_call(
+        "org.freedesktop.DBus",
+        "GetNameOwner",
+        ("org.freedesktop.Notifications",),
+    );
+    if let Ok((owner,)) = owner {
+        rule = rule.with_sender(Cow::Owned(owner));
+    }
+
     let _: () = proxy.method_call(
         "org.freedesktop.DBus.Monitoring",
         "BecomeMonitor",
         (vec![rule.match_str()], 0u32),
     )?;
 
-    // Watch the Bus for our desired notification.
+    // Buffer action signals until the notification's ID is known.
+    let pending = Arc::new(Mutex::new(Vec::<(u32, String)>::new()));
+    let pending_clone = Arc::clone(&pending);
     let _ = monitor.start_receive(
-        MatchRule::new(),
+        rule,
         Box::new(move |msg: Message, _conn: &LocalConnection| -> bool {
-            if found_clone.load(Ordering::Relaxed) {
-                true
-            } else {
-                let (notif_id, action_key): (u32, String) = match msg.read2() {
-                    Ok(v) => v,
-                    Err(_) => {
-                        return true;
-                    }
-                };
-
-                if notif_id == id {
-                    *action_clone.lock() = action_key;
-                    found_clone.store(true, Ordering::Relaxed);
-                    false
-                } else {
-                    true
-                }
+            if let Ok((notif_id, action_key)) = msg.read2() {
+                pending_clone.lock().push((notif_id, action_key));
             }
+            true
         }),
     );
 
-    // Wait until the callback fires.
-    let timeout = timeout.unwrap_or(Duration::from_secs(10));
+    let id = send_bus_call(msg)?.get1::<u32>().ok_or(Error::Connection)?;
+    let wait = wait.unwrap_or(Duration::from_secs(10));
     let start = Instant::now();
-    while !found.load(Ordering::Relaxed) && start.elapsed() < timeout {
-        let _ = monitor.process(Duration::from_secs(1))?;
+    while start.elapsed() < wait {
+        if monitor.process(Duration::from_secs(1)).is_err() {
+            break;
+        }
+        let action = {
+            let mut pending = pending.lock();
+            pending
+                .iter()
+                .position(|(pending_id, _)| *pending_id == id)
+                .map(|index| pending.remove(index).1)
+        };
+        if let Some(action) = action {
+            return Ok(action);
+        }
     }
 
-    Arc::into_inner(action).map_or_else(|| Err(Error::Timeout), |inner| Ok(inner.into_inner()))
+    Err(Error::Timeout)
 }
 
 /// Get the color that should be used for particular log level.
@@ -381,7 +446,7 @@ pub const fn level_urgency(level: log::Level) -> Urgency {
 /// A `log::Log` implementation that is controlled by `RUST_LOG` for console logs,
 /// and NOTIFY for which of those should be promoted to Notifications.
 struct NotifyLogger {
-    /// Whether to print to stderr or stdin
+    /// Whether to print to stderr instead of stdout.
     error: bool,
 }
 impl NotifyLogger {
@@ -402,13 +467,15 @@ impl log::Log for NotifyLogger {
             return;
         }
 
+        let args = record.args().to_string();
+        let args = sanitize(&args);
         let mut msg = String::new();
         let _ = write!(
             msg,
             "[{} {}] {}",
             level_color(record.level()),
             style(record.target()).bold().italic(),
-            record.args()
+            args
         );
 
         if !msg.ends_with('\n') {
@@ -424,9 +491,16 @@ impl log::Log for NotifyLogger {
             }
         }
 
+        // Notifications are only promoted when the logger's stream is not a
+        // terminal
+        let stream_is_terminal = if self.error {
+            stderr().is_terminal()
+        } else {
+            stdout().is_terminal()
+        };
         if let Some(prompt) = *PROMPT_LEVEL
             && level <= prompt
-            && !stdout().is_terminal()
+            && !stream_is_terminal
         {
             if let Some(cb) = NOTIFIER.get()
                 && cb(record, record.level())
@@ -449,19 +523,8 @@ impl log::Log for NotifyLogger {
 ///
 /// ## Errors
 /// `Error::Init`: If the logger could not be set, or already was.
-#[allow(
-    clippy::missing_panics_doc,
-    clippy::unwrap_used,
-    reason = "This function will not panic, as we check the value."
-)]
 pub fn init() -> Result<(), Error> {
-    if LOGGER.set(NotifyLogger::new(false)).is_ok() {
-        log::set_logger(LOGGER.get().unwrap()).map_err(|_| Error::Init)?;
-        log::set_max_level(log::LevelFilter::Trace);
-        Ok(())
-    } else {
-        Err(Error::Init)
-    }
+    init_logger(false)
 }
 
 /// Initialize the `NotifyLogger` as the program's Logger, but print to
@@ -470,13 +533,14 @@ pub fn init() -> Result<(), Error> {
 ///
 /// ## Errors
 /// `Error::Init`: If the logger could not be set, or already was.
-#[allow(
-    clippy::missing_panics_doc,
-    clippy::unwrap_used,
-    reason = "This function will not panic, as we check the value."
-)]
 pub fn init_error() -> Result<(), Error> {
-    if LOGGER.set(NotifyLogger::new(true)).is_ok() {
+    init_logger(true)
+}
+
+/// Initialize the `NotifyLogger` as the program's Logger
+#[allow(clippy::unwrap_used, reason = "The logger was just set above.")]
+fn init_logger(error: bool) -> Result<(), Error> {
+    if LOGGER.set(NotifyLogger::new(error)).is_ok() {
         log::set_logger(LOGGER.get().unwrap()).map_err(|_| Error::Init)?;
         log::set_max_level(log::LevelFilter::Trace);
         Ok(())
@@ -501,29 +565,45 @@ pub fn can_notify() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Error, action, init, notify};
+    use super::*;
 
     #[test]
-    pub fn simple_notify() -> Result<(), Error> {
-        notify("Notify Test", "This is a notification test!", None, None)
+    fn unbalanced_style_tags_do_not_panic() {
+        for input in ["</b><b>", "<b>", "</b>", "", "<b>a<b>b</b>c</b>", "plain"] {
+            let _ = style_tag(input, "<b>", "</b>", |tag: &str| style(tag).bold());
+        }
     }
 
     #[test]
-    pub fn notify_action() {
-        if let Ok(action) = action(
+    fn sanitize_strips_control_characters() {
+        assert_eq!(&*sanitize("ok\x1b[31mred\x07"), "ok[31mred");
+        assert_eq!(&*sanitize("plain"), "plain");
+    }
+
+    #[test]
+    fn simple_notify() {
+        let _ = notify("Notify Test", "This is a notification test!", None, None);
+    }
+
+    #[test]
+    fn notify_action_times_out_without_user_input() {
+        let result = action(
             "Notify Test",
             "This is an action test!",
             None,
             None,
             vec![("Test".to_owned(), "Test".to_owned())],
-        ) {
-            assert_eq!(action, "Test");
-        }
+            Some(Duration::from_secs(1)),
+        );
+        assert!(
+            result.is_err(),
+            "expected an error without user interaction"
+        );
     }
 
     #[test]
-    pub fn test_logger() {
-        init().expect("Failed to init");
+    fn test_logger() {
+        assert!(init().is_ok(), "Failed to init");
         log::info!("Test!");
     }
 }
